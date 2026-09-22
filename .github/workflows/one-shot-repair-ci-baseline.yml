@@ -30,7 +30,7 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           components: rustfmt,clippy
-      - name: Repair public dependency pin and assertion-test lint scopes
+      - name: Generate baseline repair
         shell: bash
         run: |
           set -euo pipefail
@@ -70,9 +70,25 @@ jobs:
                   path.write_text(prefix + test_body)
           PY
           cargo fmt --all
+      - name: Cold workspace check
+        shell: bash
+        run: |
+          set -euo pipefail
           cargo check --quiet --workspace --all-targets
+      - name: Locked workspace Clippy
+        shell: bash
+        run: |
+          set -euo pipefail
           cargo clippy --quiet --workspace --all-targets --locked -- -D warnings
+      - name: Rustfmt check
+        shell: bash
+        run: |
+          set -euo pipefail
           cargo fmt --all -- --check
+      - name: Commit validated baseline repair
+        shell: bash
+        run: |
+          set -euo pipefail
           rm .github/workflows/one-shot-repair-ci-baseline.yml
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
