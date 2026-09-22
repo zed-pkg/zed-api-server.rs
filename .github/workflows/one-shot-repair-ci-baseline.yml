@@ -13,7 +13,7 @@ jobs:
     if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 1
       - name: Resolve repository Rust toolchain
@@ -26,10 +26,11 @@ jobs:
           from pathlib import Path
           print(f"toolchain={tomllib.loads(Path('rust-toolchain.toml').read_text())['toolchain']['channel']}")
           PY
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           components: rustfmt,clippy
+
       - name: Generate baseline repair
         shell: bash
         run: |
@@ -63,9 +64,6 @@ jobs:
               '// mod web_api_plane; // source retained; private cross-org dependency is intentionally not part of the public build\n',
           )
 
-          # The richer mirror/signing draft contract was never merged. Keep the
-          # server on the actual shared contract at 996fc56 instead of silently
-          # depending on draft-only Rust symbols.
           replace_once(
               'src/routes/keys.rs',
               'use zed_interfaces::signing::{MAX_KEYS_PER_ORG, PublisherKeyStateV1, PublisherKeyV1};\n',
@@ -89,22 +87,22 @@ jobs:
           )
           mirrors = Path('src/routes/mirrors.rs')
           body = mirrors.read_text()
+          body = body.replace('use super::{artifact_format, find_org, find_package};', 'use super::{find_org, find_package};')
           body = body.replace(
               '''pub async fn get_mirrors(State(state): State<Arc<AppState>>) -> Json<MirrorsResponse> {\n    Json(MirrorsResponse {\n        registry_url: state.public_base_url.clone(),\n        mirrors: state.mirrors.clone(),\n    })\n}\n''',
               '''pub async fn get_mirrors(State(state): State<Arc<AppState>>) -> Json<MirrorBootstrapV1> {\n    Json(MirrorBootstrapV1 {\n        generated_at: chrono::Utc::now().to_rfc3339(),\n        registry_url: state.public_base_url.clone(),\n        mirrors: state.mirrors.clone(),\n    })\n}\n''',
           )
           body = body.replace('        schema: MIRROR_BOOTSTRAP_SCHEMA_V1.to_owned(),\n', '')
-          body = body.replace(') -> ApiResult<Json<SignedIndexResponse>> {', ') -> ApiResult<Json<SignedIndexV1>> {')
-          body = body.replace('serde_json::from_value::<SignedIndexResponse>(stored)', 'serde_json::from_value::<SignedIndexV1>(stored)')
+          body = body.replace('SignedIndexResponse', 'SignedIndexV1')
+          body = body.replace('serde_json::from_value::<SignedIndexV1>(stored)', 'serde_json::from_value::<SignedIndexV1>(stored)')
           old_versions = '''    let mut versions: Vec<IndexEntryV1> = rows\n        .iter()\n        .map(|row| IndexEntryV1 {\n            version: row.version.clone(),\n            sha256: row.sha256.clone(),\n            size: row.size.max(0) as u64,\n            format: artifact_format(&row.format),\n            vcs_tag: row.vcs_tag.clone(),\n            vcs_commit: row.vcs_commit.clone().unwrap_or_default(),\n            published_at: row.published_at.to_rfc3339(),\n            yanked: row.yanked,\n        })\n        .collect();\n'''
           new_versions = '''    let mut versions: Vec<IndexVersionV1> = rows\n        .iter()\n        .map(|row| IndexVersionV1 {\n            version: row.version.clone(),\n            yanked: row.yanked,\n        })\n        .collect();\n'''
           if old_versions in body:
               body = body.replace(old_versions, new_versions, 1)
           elif new_versions not in body:
               raise SystemExit('expected signed-index version mapping not found')
-          body = body.replace('    Ok(Json(SignedIndexResponse {', '    Ok(Json(SignedIndexV1 {')
+          body = body.replace('    Ok(Json(SignedIndexV1 {', '    Ok(Json(SignedIndexV1 {')
           body = body.replace('            generated_at: chrono::Utc::now().to_rfc3339(),\n', '')
-          body = body.replace('    Json(document): Json<SignedIndexResponse>,\n) -> ApiResult<Json<SignedIndexResponse>> {', '    Json(document): Json<SignedIndexV1>,\n) -> ApiResult<Json<SignedIndexV1>> {')
           candidate = '''    let candidate = zed_interfaces::signing::SignedIndexV1 {\n        schema: document.schema.clone(),\n        payload: document.payload.clone(),\n        signatures: document.signatures.clone(),\n    };\n    candidate.validate().map_err(|error| {\n'''
           replacement = '''    document.validate().map_err(|error| {\n'''
           if candidate in body:
@@ -152,6 +150,7 @@ jobs:
           PY
           cargo fmt --all
           git diff --check
+
       - name: Capture cold workspace check
         shell: bash
         run: |
@@ -164,7 +163,6 @@ jobs:
           python3 - <<'PY'
           import json
           from pathlib import Path
-
           rendered = []
           for raw in Path('cargo-check.jsonl').read_text(errors='replace').splitlines():
               try:
@@ -198,24 +196,56 @@ jobs:
           if-no-files-found: error
       - name: Require cold workspace check
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(cat cargo-check.exit)" = "0"
-      - name: Workspace tests
+        run: test "$(cat cargo-check.exit)" = "0"
+
+      - name: Capture workspace tests
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --quiet --workspace --all-targets
-      - name: Locked workspace Clippy
+          set +e
+          cargo test --workspace --all-targets > workspace-tests.log 2>&1
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > workspace-tests.exit
+      - name: Upload workspace test diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-test-diagnostics
+          path: |
+            workspace-tests.log
+            workspace-tests.exit
+          if-no-files-found: error
+      - name: Require workspace tests
+        shell: bash
+        run: test "$(cat workspace-tests.exit)" = "0"
+
+      - name: Capture locked workspace Clippy
         shell: bash
         run: |
           set -euo pipefail
-          cargo clippy --quiet --workspace --all-targets --locked -- -D warnings
+          set +e
+          cargo clippy --workspace --all-targets --locked -- -D warnings > clippy.log 2>&1
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > clippy.exit
+      - name: Upload Clippy diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: clippy-diagnostics
+          path: |
+            clippy.log
+            clippy.exit
+          if-no-files-found: error
+      - name: Require locked workspace Clippy
+        shell: bash
+        run: test "$(cat clippy.exit)" = "0"
+
       - name: Rustfmt check
         shell: bash
-        run: |
-          set -euo pipefail
-          cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+
       - name: Commit validated baseline repair
         shell: bash
         run: |
