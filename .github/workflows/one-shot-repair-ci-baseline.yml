@@ -30,7 +30,7 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           components: rustfmt,clippy
-      - name: Repair immutable dependency pins and assertion-test lint scopes
+      - name: Repair public dependency pin and assertion-test lint scopes
         shell: bash
         run: |
           set -euo pipefail
@@ -43,12 +43,17 @@ jobs:
           new = 'zed-interfaces = { git = "https://github.com/zed-pkg/zed-interfaces.git", rev = "996fc56e20c4bb41366377be14edfae886b84e82" }'
           if old not in text and new not in text:
               raise SystemExit('expected zed-interfaces dependency declaration not found')
-          text = text.replace(old, new)
-          k8s = 'k8s-web-api-data-plane = { git = "https://github.com/ORESoftware/k8s-libs-and-shared-defs.git", rev = "5149edd3dd2d1bebc4ddcdc1e250d5ab5f70a9e9" }'
-          if k8s not in text:
-              marker = new + '\n'
-              text = text.replace(marker, marker + k8s + '\n')
-          cargo.write_text(text)
+          cargo.write_text(text.replace(old, new))
+
+          main = Path('src/main.rs')
+          body = main.read_text()
+          active = 'mod web_api_plane;\n'
+          inactive = '// mod web_api_plane; // source retained; private cross-org dependency is intentionally not part of the public build\n'
+          if active in body:
+              body = body.replace(active, inactive, 1)
+          elif inactive not in body:
+              raise SystemExit('expected web_api_plane module declaration not found')
+          main.write_text(body)
 
           allowances = {
               'tests/dockerfile_runtime_contract.rs': '#![allow(clippy::expect_used, clippy::panic)]\n',
@@ -60,13 +65,11 @@ jobs:
           }
           for name, prefix in allowances.items():
               path = Path(name)
-              body = path.read_text()
-              if not body.startswith(prefix):
-                  path.write_text(prefix + body)
+              test_body = path.read_text()
+              if not test_body.startswith(prefix):
+                  path.write_text(prefix + test_body)
           PY
           cargo fmt --all
-          # Intentionally do not restore a Rust target cache here. This must prove
-          # the committed cross-repository pins from a cold dependency graph.
           cargo check --quiet --workspace --all-targets
           cargo clippy --quiet --workspace --all-targets --locked -- -D warnings
           cargo fmt --all -- --check
