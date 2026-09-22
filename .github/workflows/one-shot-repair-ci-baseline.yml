@@ -30,31 +30,50 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           components: rustfmt,clippy
-      - name: Scope assertion lints to test crates, format, and prove Clippy
+      - name: Repair immutable dependency pins and assertion-test lint scopes
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
 
+          cargo = Path('Cargo.toml')
+          text = cargo.read_text()
+          old = 'zed-interfaces = { git = "https://github.com/zed-pkg/zed-interfaces.git", rev = "4b87e425b04777b0ee413971dc1df805d24f295f" }'
+          new = 'zed-interfaces = { git = "https://github.com/zed-pkg/zed-interfaces.git", rev = "996fc56e20c4bb41366377be14edfae886b84e82" }'
+          if old not in text and new not in text:
+              raise SystemExit('expected zed-interfaces dependency declaration not found')
+          text = text.replace(old, new)
+          k8s = 'k8s-web-api-data-plane = { git = "https://github.com/ORESoftware/k8s-libs-and-shared-defs.git", rev = "5149edd3dd2d1bebc4ddcdc1e250d5ab5f70a9e9" }'
+          if k8s not in text:
+              marker = new + '\n'
+              text = text.replace(marker, marker + k8s + '\n')
+          cargo.write_text(text)
+
           allowances = {
               'tests/dockerfile_runtime_contract.rs': '#![allow(clippy::expect_used, clippy::panic)]\n',
               'tests/package_metadata.rs': '#![allow(clippy::expect_used)]\n',
               'tests/formal_workflow_policy.rs': '#![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]\n',
               'tests/rate_limit_env_contract.rs': '#![allow(clippy::expect_used, clippy::panic)]\n',
+              'tests/cli_flags_dotenv_runtime.rs': '#![allow(clippy::expect_used)]\n',
+              'tests/database_boundary.rs': '#![allow(clippy::panic)]\n',
           }
           for name, prefix in allowances.items():
               path = Path(name)
-              text = path.read_text()
-              if not text.startswith(prefix):
-                  path.write_text(prefix + text)
+              body = path.read_text()
+              if not body.startswith(prefix):
+                  path.write_text(prefix + body)
           PY
           cargo fmt --all
+          # Intentionally do not restore a Rust target cache here. This must prove
+          # the committed cross-repository pins from a cold dependency graph.
+          cargo check --quiet --workspace --all-targets
           cargo clippy --quiet --workspace --all-targets --locked -- -D warnings
+          cargo fmt --all -- --check
           rm .github/workflows/one-shot-repair-ci-baseline.yml
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
           git diff --cached --check
-          git commit -m 'chore: repair formatting and test lint baseline'
+          git commit -m 'chore: repair dependency, formatting, and test lint baseline'
           git push origin HEAD:chore/repair-ci-baseline-20260922
