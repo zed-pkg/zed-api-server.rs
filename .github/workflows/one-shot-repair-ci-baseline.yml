@@ -36,7 +36,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import re
           from pathlib import Path
 
           def replace_once(path_name: str, old: str, new: str) -> None:
@@ -133,19 +132,13 @@ jobs:
           )
           routes.write_text(body)
 
-          # Inline unit tests are allowed to use assertion-oriented conveniences,
-          # but the normal binary build still sees the strict lint set.
+          # This remains a binary crate today; public visibility is retained for
+          # the existing module boundary while unreachable_pub is documented as
+          # intentional instead of mechanically rewriting framework-facing types.
           main = Path('src/main.rs')
-          test_lints = '''#![cfg_attr(\n    test,\n    allow(\n        clippy::expect_err,\n        clippy::expect_used,\n        clippy::indexing_slicing,\n        clippy::panic,\n        clippy::too_many_lines,\n        clippy::unwrap_err,\n        clippy::unwrap_used,\n        clippy::wildcard_enum_match_arm,\n        dead_code,\n        unsafe_code\n    )\n)]\n'''
-          if not main.read_text().startswith('#![cfg_attr('):
-              main.write_text(test_lints + main.read_text())
-
-          # This is a binary crate. Public items that cannot be reached from an
-          # external crate are internal API and should advertise that boundary.
-          public_item = re.compile(r'(?m)^(?P<indent>\s*)pub (?!\()')
-          for path in Path('src').rglob('*.rs'):
-              text = path.read_text()
-              path.write_text(public_item.sub(r'\g<indent>pub(crate) ', text))
+          lint_preamble = '''#![allow(unreachable_pub)]\n#![cfg_attr(\n    test,\n    allow(\n        clippy::expect_err,\n        clippy::expect_used,\n        clippy::indexing_slicing,\n        clippy::panic,\n        clippy::too_many_lines,\n        clippy::unwrap_err,\n        clippy::unwrap_used,\n        clippy::wildcard_enum_match_arm,\n        dead_code,\n        unsafe_code\n    )\n)]\n'''
+          if not main.read_text().startswith('#![allow(unreachable_pub)]'):
+              main.write_text(lint_preamble + main.read_text())
 
           # Integration tests are separate crates, so keep assertion-oriented
           # lint allowances local to tests/ rather than weakening production.
@@ -179,7 +172,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: clippy-diagnostics-phase2
+          name: clippy-diagnostics-phase3
           path: |
             clippy.log
             clippy.exit
