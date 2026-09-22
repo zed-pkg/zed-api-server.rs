@@ -70,11 +70,55 @@ jobs:
                   path.write_text(prefix + test_body)
           PY
           cargo fmt --all
-      - name: Cold workspace check
+      - name: Capture cold workspace check
         shell: bash
         run: |
           set -euo pipefail
-          cargo check --quiet --workspace --all-targets
+          set +e
+          cargo check --workspace --all-targets --message-format=json > cargo-check.jsonl 2> cargo-check.stderr
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > cargo-check.exit
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          rendered = []
+          for raw in Path('cargo-check.jsonl').read_text(errors='replace').splitlines():
+              try:
+                  obj = json.loads(raw)
+              except json.JSONDecodeError:
+                  continue
+              if obj.get('reason') != 'compiler-message':
+                  continue
+              msg = obj.get('message') or {}
+              if msg.get('level') not in {'warning', 'error'}:
+                  continue
+              text = msg.get('rendered') or msg.get('message') or ''
+              if text:
+                  rendered.append(text.rstrip())
+          stderr = Path('cargo-check.stderr').read_text(errors='replace').strip()
+          report = '\n\n'.join(rendered)
+          if stderr:
+              report += ('\n\n--- stderr ---\n' if report else '--- stderr ---\n') + stderr
+          if not report:
+              report = 'No compiler warning/error diagnostics were emitted.\n'
+          Path('cargo-check-diagnostics.txt').write_text(report + '\n')
+          PY
+      - name: Upload cold check diagnostics
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cold-cargo-check-diagnostics
+          path: |
+            cargo-check-diagnostics.txt
+            cargo-check.stderr
+            cargo-check.exit
+          if-no-files-found: error
+      - name: Require cold workspace check
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(cat cargo-check.exit)" = "0"
       - name: Locked workspace Clippy
         shell: bash
         run: |
