@@ -37,6 +37,18 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
+          def replace_once(path_name: str, old: str, new: str) -> None:
+              path = Path(path_name)
+              text = path.read_text()
+              if old in text:
+                  if text.count(old) != 1:
+                      raise SystemExit(f'expected unique anchor in {path_name}: {old[:100]!r}')
+                  path.write_text(text.replace(old, new, 1))
+                  return
+              if new in text:
+                  return
+              raise SystemExit(f'expected patch anchor missing in {path_name}: {old[:100]!r}')
+
           cargo = Path('Cargo.toml')
           text = cargo.read_text()
           old = 'zed-interfaces = { git = "https://github.com/zed-pkg/zed-interfaces.git", rev = "4b87e425b04777b0ee413971dc1df805d24f295f" }'
@@ -45,15 +57,84 @@ jobs:
               raise SystemExit('expected zed-interfaces dependency declaration not found')
           cargo.write_text(text.replace(old, new))
 
-          main = Path('src/main.rs')
-          body = main.read_text()
-          active = 'mod web_api_plane;\n'
-          inactive = '// mod web_api_plane; // source retained; private cross-org dependency is intentionally not part of the public build\n'
-          if active in body:
-              body = body.replace(active, inactive, 1)
-          elif inactive not in body:
-              raise SystemExit('expected web_api_plane module declaration not found')
-          main.write_text(body)
+          replace_once(
+              'src/main.rs',
+              'mod web_api_plane;\n',
+              '// mod web_api_plane; // source retained; private cross-org dependency is intentionally not part of the public build\n',
+          )
+
+          # The richer mirror/signing draft contract was never merged. Keep the
+          # server on the actual shared contract at 996fc56 instead of silently
+          # depending on draft-only Rust symbols.
+          replace_once(
+              'src/routes/keys.rs',
+              'use zed_interfaces::signing::{MAX_KEYS_PER_ORG, PublisherKeyStateV1, PublisherKeyV1};\n',
+              'use zed_interfaces::signing::{PublisherKeyStateV1, PublisherKeyV1};\n',
+          )
+          replace_once(
+              'src/routes/keys.rs',
+              'use super::find_org;\n',
+              '''use super::find_org;\n\n// Server admission policy. The merged shared contract validates key shape but\n// intentionally does not prescribe an org-level storage cardinality.\nconst MAX_KEYS_PER_ORG: usize = 8;\n\nfn publisher_key_state_str(state: PublisherKeyStateV1) -> &'static str {\n    match state {\n        PublisherKeyStateV1::Active => "active",\n        PublisherKeyStateV1::Retired => "retired",\n        PublisherKeyStateV1::Revoked => "revoked",\n    }\n}\n''',
+          )
+          keys = Path('src/routes/keys.rs')
+          body = keys.read_text()
+          body = body.replace('        org: org_slug,\n        keys:', '        keys:')
+          body = body.replace('key.state.as_str().to_owned()', 'publisher_key_state_str(key.state).to_owned()')
+          keys.write_text(body)
+
+          replace_once(
+              'src/routes/mirrors.rs',
+              '''use zed_interfaces::mirror::{MIRROR_BOOTSTRAP_SCHEMA_V1, MirrorBootstrapV1};\nuse zed_interfaces::registry::{MirrorsResponse, SignedIndexResponse};\nuse zed_interfaces::signing::{IndexAttestationV1, IndexEntryV1, SIGNED_INDEX_SCHEMA_V1};\n''',
+              '''use zed_interfaces::mirror::MirrorBootstrapV1;\nuse zed_interfaces::signing::{\n    IndexAttestationV1, IndexVersionV1, SIGNED_INDEX_SCHEMA_V1, SignedIndexV1,\n};\n''',
+          )
+          mirrors = Path('src/routes/mirrors.rs')
+          body = mirrors.read_text()
+          body = body.replace(
+              '''pub async fn get_mirrors(State(state): State<Arc<AppState>>) -> Json<MirrorsResponse> {\n    Json(MirrorsResponse {\n        registry_url: state.public_base_url.clone(),\n        mirrors: state.mirrors.clone(),\n    })\n}\n''',
+              '''pub async fn get_mirrors(State(state): State<Arc<AppState>>) -> Json<MirrorBootstrapV1> {\n    Json(MirrorBootstrapV1 {\n        generated_at: chrono::Utc::now().to_rfc3339(),\n        registry_url: state.public_base_url.clone(),\n        mirrors: state.mirrors.clone(),\n    })\n}\n''',
+          )
+          body = body.replace('        schema: MIRROR_BOOTSTRAP_SCHEMA_V1.to_owned(),\n', '')
+          body = body.replace(') -> ApiResult<Json<SignedIndexResponse>> {', ') -> ApiResult<Json<SignedIndexV1>> {')
+          body = body.replace('serde_json::from_value::<SignedIndexResponse>(stored)', 'serde_json::from_value::<SignedIndexV1>(stored)')
+          old_versions = '''    let mut versions: Vec<IndexEntryV1> = rows\n        .iter()\n        .map(|row| IndexEntryV1 {\n            version: row.version.clone(),\n            sha256: row.sha256.clone(),\n            size: row.size.max(0) as u64,\n            format: artifact_format(&row.format),\n            vcs_tag: row.vcs_tag.clone(),\n            vcs_commit: row.vcs_commit.clone().unwrap_or_default(),\n            published_at: row.published_at.to_rfc3339(),\n            yanked: row.yanked,\n        })\n        .collect();\n'''
+          new_versions = '''    let mut versions: Vec<IndexVersionV1> = rows\n        .iter()\n        .map(|row| IndexVersionV1 {\n            version: row.version.clone(),\n            yanked: row.yanked,\n        })\n        .collect();\n'''
+          if old_versions in body:
+              body = body.replace(old_versions, new_versions, 1)
+          elif new_versions not in body:
+              raise SystemExit('expected signed-index version mapping not found')
+          body = body.replace('    Ok(Json(SignedIndexResponse {', '    Ok(Json(SignedIndexV1 {')
+          body = body.replace('            generated_at: chrono::Utc::now().to_rfc3339(),\n', '')
+          body = body.replace('    Json(document): Json<SignedIndexResponse>,\n) -> ApiResult<Json<SignedIndexResponse>> {', '    Json(document): Json<SignedIndexV1>,\n) -> ApiResult<Json<SignedIndexV1>> {')
+          candidate = '''    let candidate = zed_interfaces::signing::SignedIndexV1 {\n        schema: document.schema.clone(),\n        payload: document.payload.clone(),\n        signatures: document.signatures.clone(),\n    };\n    candidate.validate().map_err(|error| {\n'''
+          replacement = '''    document.validate().map_err(|error| {\n'''
+          if candidate in body:
+              body = body.replace(candidate, replacement, 1)
+          elif replacement not in body:
+              raise SystemExit('expected signed-index validation block not found')
+          body = body.replace(
+              'let preimage = zed_interfaces::signing::index_attestation_preimage(&document.payload).map_err(',
+              'let preimage = document.preimage().map_err(',
+          )
+          mirrors.write_text(body)
+
+          config = Path('src/config.rs')
+          body = config.read_text()
+          old_normalize = '''    zed_interfaces::mirror::normalize_mirrors(&mirrors)\n        .map_err(|error| anyhow::anyhow!("ZED_MIRRORS is invalid: {error}"))\n'''
+          new_normalize = '''    if mirrors.len() > zed_interfaces::mirror::MAX_MIRRORS {\n        bail!(\n            "ZED_MIRRORS lists {} mirrors; max is {}",\n            mirrors.len(),\n            zed_interfaces::mirror::MAX_MIRRORS\n        );\n    }\n    let mut seen = std::collections::BTreeSet::new();\n    for mirror in &mirrors {\n        mirror\n            .validate()\n            .map_err(|error| anyhow::anyhow!("ZED_MIRRORS is invalid: {error}"))?;\n        let id = mirror.identifier();\n        if !seen.insert(id.clone()) {\n            bail!("ZED_MIRRORS contains duplicate mirror `{id}`");\n        }\n    }\n    let mut mirrors = mirrors;\n    mirrors.sort_by_key(zed_interfaces::mirror::MirrorDescriptorV1::order_key);\n    Ok(mirrors)\n'''
+          if old_normalize in body:
+              body = body.replace(old_normalize, new_normalize, 1)
+          elif new_normalize not in body:
+              raise SystemExit('expected mirror normalization call not found')
+          config.write_text(body)
+
+          routes = Path('src/routes/mod.rs')
+          body = routes.read_text()
+          body = body.replace('        assert_eq!(ROUTE_MIRRORS, r::mirrors_path());\n', '')
+          body = body.replace(
+              '''        assert_eq!(\n            fill(ROUTE_SIGNED_INDEX),\n            r::signed_index_path("acme", "http-kit")\n        );\n''',
+              '',
+          )
+          routes.write_text(body)
 
           allowances = {
               'tests/dockerfile_runtime_contract.rs': '#![allow(clippy::expect_used, clippy::panic)]\n',
@@ -70,6 +151,7 @@ jobs:
                   path.write_text(prefix + test_body)
           PY
           cargo fmt --all
+          git diff --check
       - name: Capture cold workspace check
         shell: bash
         run: |
@@ -119,6 +201,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(cat cargo-check.exit)" = "0"
+      - name: Workspace tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --quiet --workspace --all-targets
       - name: Locked workspace Clippy
         shell: bash
         run: |
@@ -138,5 +225,5 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
           git diff --cached --check
-          git commit -m 'chore: repair dependency, formatting, and test lint baseline'
+          git commit -m 'chore: repair dependency, contract, formatting, and test lint baseline'
           git push origin HEAD:chore/repair-ci-baseline-20260922
