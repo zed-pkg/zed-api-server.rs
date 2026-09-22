@@ -132,6 +132,18 @@ jobs:
           )
           routes.write_text(body)
 
+          storage_report = Path('src/storage_report.rs')
+          body = storage_report.read_text()
+          body = body.replace(
+              '''    /// Is this backend durable across a restart of the process?\n    #[must_use]\n    pub const fn is_durable(self) -> bool {\n        match self {\n            Self::ProcessMemory => false,\n            Self::Filesystem | Self::ObjectStore => true,\n        }\n    }\n\n''',
+              '',
+          )
+          body = body.replace(
+              '''impl StorageHealth {\n    #[must_use]\n    pub const fn is_reachable(&self) -> bool {\n        matches!(self, Self::Reachable { .. })\n    }\n}\n\n''',
+              '',
+          )
+          storage_report.write_text(body)
+
           # This remains a binary crate today; public visibility is retained for
           # the existing module boundary while unreachable_pub is documented as
           # intentional instead of mechanically rewriting framework-facing types.
@@ -171,6 +183,9 @@ jobs:
           rc=$?
           set -e
           printf '%s\n' "$rc" > clippy.exit
+          if [ "$rc" -ne 0 ]; then
+            cat clippy.log
+          fi
       - name: Upload Clippy diagnostics
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
