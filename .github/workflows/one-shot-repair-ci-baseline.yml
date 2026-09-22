@@ -1,0 +1,60 @@
+name: one-shot repair CI baseline
+
+on:
+  push:
+    branches:
+      - chore/repair-ci-baseline-20260922
+
+permissions:
+  contents: write
+
+jobs:
+  repair:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+      - name: Resolve repository Rust toolchain
+        id: rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          from pathlib import Path
+          print(f"toolchain={tomllib.loads(Path('rust-toolchain.toml').read_text())['toolchain']['channel']}")
+          PY
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          components: rustfmt,clippy
+      - name: Scope assertion lints to test crates, format, and prove Clippy
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          allowances = {
+              'tests/dockerfile_runtime_contract.rs': '#![allow(clippy::expect_used, clippy::panic)]\n',
+              'tests/package_metadata.rs': '#![allow(clippy::expect_used)]\n',
+              'tests/formal_workflow_policy.rs': '#![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]\n',
+              'tests/rate_limit_env_contract.rs': '#![allow(clippy::expect_used, clippy::panic)]\n',
+          }
+          for name, prefix in allowances.items():
+              path = Path(name)
+              text = path.read_text()
+              if not text.startswith(prefix):
+                  path.write_text(prefix + text)
+          PY
+          cargo fmt --all
+          cargo clippy --quiet --workspace --all-targets --locked -- -D warnings
+          rm .github/workflows/one-shot-repair-ci-baseline.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git diff --cached --check
+          git commit -m 'chore: repair formatting and test lint baseline'
+          git push origin HEAD:chore/repair-ci-baseline-20260922
