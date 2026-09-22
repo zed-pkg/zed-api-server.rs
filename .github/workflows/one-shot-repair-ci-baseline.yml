@@ -132,17 +132,16 @@ jobs:
           )
           routes.write_text(body)
 
-          storage_report = Path('src/storage_report.rs')
-          body = storage_report.read_text()
-          body = body.replace(
-              '''    /// Is this backend durable across a restart of the process?\n    #[must_use]\n    pub const fn is_durable(self) -> bool {\n        match self {\n            Self::ProcessMemory => false,\n            Self::Filesystem | Self::ObjectStore => true,\n        }\n    }\n\n''',
-              '',
+          replace_once(
+              'src/storage_report.rs',
+              '''    /// Is this backend durable across a restart of the process?\n    #[must_use]\n    pub const fn is_durable(self) -> bool {\n        match self {\n            Self::ProcessMemory => false,\n            Self::Filesystem | Self::ObjectStore => true,\n        }\n    }\n''',
+              '''    /// Is this backend durable across a restart of the process?\n    #[cfg(test)]\n    #[must_use]\n    pub const fn is_durable(self) -> bool {\n        match self {\n            Self::ProcessMemory => false,\n            Self::Filesystem | Self::ObjectStore => true,\n        }\n    }\n''',
           )
-          body = body.replace(
-              '''impl StorageHealth {\n    #[must_use]\n    pub const fn is_reachable(&self) -> bool {\n        matches!(self, Self::Reachable { .. })\n    }\n}\n\n''',
-              '',
+          replace_once(
+              'src/storage_report.rs',
+              '''impl StorageHealth {\n    #[must_use]\n    pub const fn is_reachable(&self) -> bool {\n        matches!(self, Self::Reachable { .. })\n    }\n}\n''',
+              '''impl StorageHealth {\n    #[cfg(test)]\n    #[must_use]\n    pub const fn is_reachable(&self) -> bool {\n        matches!(self, Self::Reachable { .. })\n    }\n}\n''',
           )
-          storage_report.write_text(body)
 
           # This remains a binary crate today; public visibility is retained for
           # the existing module boundary while unreachable_pub is documented as
