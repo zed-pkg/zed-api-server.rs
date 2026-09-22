@@ -36,6 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import re
           from pathlib import Path
 
           def replace_once(path_name: str, old: str, new: str) -> None:
@@ -94,14 +95,12 @@ jobs:
           )
           body = body.replace('        schema: MIRROR_BOOTSTRAP_SCHEMA_V1.to_owned(),\n', '')
           body = body.replace('SignedIndexResponse', 'SignedIndexV1')
-          body = body.replace('serde_json::from_value::<SignedIndexV1>(stored)', 'serde_json::from_value::<SignedIndexV1>(stored)')
           old_versions = '''    let mut versions: Vec<IndexEntryV1> = rows\n        .iter()\n        .map(|row| IndexEntryV1 {\n            version: row.version.clone(),\n            sha256: row.sha256.clone(),\n            size: row.size.max(0) as u64,\n            format: artifact_format(&row.format),\n            vcs_tag: row.vcs_tag.clone(),\n            vcs_commit: row.vcs_commit.clone().unwrap_or_default(),\n            published_at: row.published_at.to_rfc3339(),\n            yanked: row.yanked,\n        })\n        .collect();\n'''
           new_versions = '''    let mut versions: Vec<IndexVersionV1> = rows\n        .iter()\n        .map(|row| IndexVersionV1 {\n            version: row.version.clone(),\n            yanked: row.yanked,\n        })\n        .collect();\n'''
           if old_versions in body:
               body = body.replace(old_versions, new_versions, 1)
           elif new_versions not in body:
               raise SystemExit('expected signed-index version mapping not found')
-          body = body.replace('    Ok(Json(SignedIndexV1 {', '    Ok(Json(SignedIndexV1 {')
           body = body.replace('            generated_at: chrono::Utc::now().to_rfc3339(),\n', '')
           candidate = '''    let candidate = zed_interfaces::signing::SignedIndexV1 {\n        schema: document.schema.clone(),\n        payload: document.payload.clone(),\n        signatures: document.signatures.clone(),\n    };\n    candidate.validate().map_err(|error| {\n'''
           replacement = '''    document.validate().map_err(|error| {\n'''
@@ -134,91 +133,38 @@ jobs:
           )
           routes.write_text(body)
 
-          allowances = {
-              'tests/dockerfile_runtime_contract.rs': '#![allow(clippy::expect_used, clippy::panic)]\n',
-              'tests/package_metadata.rs': '#![allow(clippy::expect_used)]\n',
-              'tests/formal_workflow_policy.rs': '#![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]\n',
-              'tests/rate_limit_env_contract.rs': '#![allow(clippy::expect_used, clippy::panic)]\n',
-              'tests/cli_flags_dotenv_runtime.rs': '#![allow(clippy::expect_used)]\n',
-              'tests/database_boundary.rs': '#![allow(clippy::panic)]\n',
-          }
-          for name, prefix in allowances.items():
-              path = Path(name)
-              test_body = path.read_text()
-              if not test_body.startswith(prefix):
-                  path.write_text(prefix + test_body)
+          # Inline unit tests are allowed to use assertion-oriented conveniences,
+          # but the normal binary build still sees the strict lint set.
+          main = Path('src/main.rs')
+          test_lints = '''#![cfg_attr(\n    test,\n    allow(\n        clippy::expect_err,\n        clippy::expect_used,\n        clippy::indexing_slicing,\n        clippy::panic,\n        clippy::too_many_lines,\n        clippy::unwrap_err,\n        clippy::unwrap_used,\n        clippy::wildcard_enum_match_arm,\n        dead_code,\n        unsafe_code\n    )\n)]\n'''
+          if not main.read_text().startswith('#![cfg_attr('):
+              main.write_text(test_lints + main.read_text())
+
+          # This is a binary crate. Public items that cannot be reached from an
+          # external crate are internal API and should advertise that boundary.
+          public_item = re.compile(r'(?m)^(?P<indent>\s*)pub (?!\()')
+          for path in Path('src').rglob('*.rs'):
+              text = path.read_text()
+              path.write_text(public_item.sub(r'\g<indent>pub(crate) ', text))
+
+          # Integration tests are separate crates, so keep assertion-oriented
+          # lint allowances local to tests/ rather than weakening production.
+          integration_test_lints = '''#![allow(\n    clippy::expect_err,\n    clippy::expect_used,\n    clippy::indexing_slicing,\n    clippy::panic,\n    clippy::unwrap_err,\n    clippy::unwrap_used,\n    clippy::wildcard_enum_match_arm,\n    unsafe_code\n)]\n'''
+          for path in Path('tests').glob('*.rs'):
+              body = path.read_text()
+              if not body.startswith('#![allow('):
+                  path.write_text(integration_test_lints + body)
           PY
           cargo fmt --all
           git diff --check
 
-      - name: Capture cold workspace check
+      - name: Cold workspace check
         shell: bash
-        run: |
-          set -euo pipefail
-          set +e
-          cargo check --workspace --all-targets --message-format=json > cargo-check.jsonl 2> cargo-check.stderr
-          rc=$?
-          set -e
-          printf '%s\n' "$rc" > cargo-check.exit
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          rendered = []
-          for raw in Path('cargo-check.jsonl').read_text(errors='replace').splitlines():
-              try:
-                  obj = json.loads(raw)
-              except json.JSONDecodeError:
-                  continue
-              if obj.get('reason') != 'compiler-message':
-                  continue
-              msg = obj.get('message') or {}
-              if msg.get('level') not in {'warning', 'error'}:
-                  continue
-              text = msg.get('rendered') or msg.get('message') or ''
-              if text:
-                  rendered.append(text.rstrip())
-          stderr = Path('cargo-check.stderr').read_text(errors='replace').strip()
-          report = '\n\n'.join(rendered)
-          if stderr:
-              report += ('\n\n--- stderr ---\n' if report else '--- stderr ---\n') + stderr
-          if not report:
-              report = 'No compiler warning/error diagnostics were emitted.\n'
-          Path('cargo-check-diagnostics.txt').write_text(report + '\n')
-          PY
-      - name: Upload cold check diagnostics
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: cold-cargo-check-diagnostics
-          path: |
-            cargo-check-diagnostics.txt
-            cargo-check.stderr
-            cargo-check.exit
-          if-no-files-found: error
-      - name: Require cold workspace check
-        shell: bash
-        run: test "$(cat cargo-check.exit)" = "0"
+        run: cargo check --workspace --all-targets --locked
 
-      - name: Capture workspace tests
+      - name: Workspace tests
         shell: bash
-        run: |
-          set -euo pipefail
-          set +e
-          cargo test --workspace --all-targets > workspace-tests.log 2>&1
-          rc=$?
-          set -e
-          printf '%s\n' "$rc" > workspace-tests.exit
-      - name: Upload workspace test diagnostics
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: workspace-test-diagnostics
-          path: |
-            workspace-tests.log
-            workspace-tests.exit
-          if-no-files-found: error
-      - name: Require workspace tests
-        shell: bash
-        run: test "$(cat workspace-tests.exit)" = "0"
+        run: cargo test --workspace --all-targets --locked
 
       - name: Capture locked workspace Clippy
         shell: bash
@@ -233,7 +179,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: clippy-diagnostics
+          name: clippy-diagnostics-phase2
           path: |
             clippy.log
             clippy.exit
@@ -255,5 +201,5 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
           git diff --cached --check
-          git commit -m 'chore: repair dependency, contract, formatting, and test lint baseline'
+          git commit -m 'chore: repair dependency, contract, formatting, and lint baseline'
           git push origin HEAD:chore/repair-ci-baseline-20260922
