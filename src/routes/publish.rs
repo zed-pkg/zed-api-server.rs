@@ -46,7 +46,9 @@ async fn require_repository_control(
         }),
         RepoControl::Unreadable => Err(ApiErr::bad_request(
             "invalid_repository_url",
-            format!("write the repository as https://github.com/owner/repo, not `{repo_url}`"),
+            format!(
+                "write the repository as https://github.com/owner/repo, with its current name on GitHub, not `{repo_url}`"
+            ),
         )),
     }
 }

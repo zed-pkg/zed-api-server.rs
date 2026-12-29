@@ -40,8 +40,17 @@ pub enum RepoControl {
     Proven,
     /// Neither repository carries the org's line.
     Unproven,
-    /// Points at GitHub in a form other than `https://github.com/owner/repo`.
+    /// Points at GitHub in a form other than `https://github.com/owner/repo`,
+    /// or by a name that GitHub redirects to another one.
     Unreadable,
+}
+
+#[derive(Debug, PartialEq)]
+enum Lookup {
+    Missing,
+    /// GitHub answered for a repository with another name.
+    Renamed,
+    Owner(u64),
 }
 
 /// Server-side provenance enforcement: the declared backing repo must carry
@@ -85,9 +94,21 @@ impl TagVerifier {
             );
             return Ok(RepoControl::Skipped);
         };
+        let owner_id = match self.repository_owner(&owner, &repo).await? {
+            Lookup::Missing => return Ok(RepoControl::Unproven),
+            Lookup::Renamed => return Ok(RepoControl::Unreadable),
+            Lookup::Owner(id) => id,
+        };
         let line = control_line(org_id);
-        for repo in [repo.as_str(), ".github"] {
-            if let Some(text) = self.control_file(&owner, repo).await?
+        for candidate in [repo.as_str(), ".github"] {
+            // Names can change hands. Only the owner's permanent id shows that
+            // both repositories belong to the same account.
+            if candidate != repo
+                && self.repository_owner(&owner, candidate).await? != Lookup::Owner(owner_id)
+            {
+                continue;
+            }
+            if let Some(text) = self.control_file(&owner, candidate).await?
                 && text.lines().any(|entry| entry.trim() == line)
             {
                 return Ok(RepoControl::Proven);
@@ -96,21 +117,46 @@ impl TagVerifier {
         Ok(RepoControl::Unproven)
     }
 
+    fn github_get(&self, path: &str) -> reqwest::RequestBuilder {
+        let request = self.client.get(format!("{}{path}", self.github_api));
+        match &self.github_token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
+    }
+
+    /// Who owns the repository that has exactly this name today.
+    async fn repository_owner(&self, owner: &str, repo: &str) -> Result<Lookup> {
+        let path = format!(
+            "/repos/{}/{}",
+            utf8_percent_encode(owner, TAG_ENCODE_SET),
+            utf8_percent_encode(repo, TAG_ENCODE_SET)
+        );
+        let response = self.github_get(&path).send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Lookup::Missing);
+        }
+        // The client follows GitHub's redirect for a renamed or moved
+        // repository, so compare the name that answered.
+        let body: serde_json::Value = response.error_for_status()?.json().await?;
+        let named = body["full_name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&format!("{owner}/{repo}")));
+        Ok(match (named, body["owner"]["id"].as_u64()) {
+            (true, Some(id)) => Lookup::Owner(id),
+            _ => Lookup::Renamed,
+        })
+    }
+
     /// The control file on the default branch, or `None` when there is none.
     async fn control_file(&self, owner: &str, repo: &str) -> Result<Option<String>> {
         let owner = utf8_percent_encode(owner, TAG_ENCODE_SET);
         let repo = utf8_percent_encode(repo, TAG_ENCODE_SET);
-        let mut request = self
-            .client
-            .get(format!(
-                "{}/repos/{owner}/{repo}/contents/{CONTROL_FILE}",
-                self.github_api
-            ))
-            .header("Accept", "application/vnd.github.raw+json");
-        if let Some(token) = &self.github_token {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await?;
+        let response = self
+            .github_get(&format!("/repos/{owner}/{repo}/contents/{CONTROL_FILE}"))
+            .header("Accept", "application/vnd.github.raw+json")
+            .send()
+            .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -211,11 +257,16 @@ fn names_github(repo_url: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// GitHub's contents API with one control file per repository listed.
-    async fn verifier(files: Vec<(&'static str, String)>) -> TagVerifier {
+    /// GitHub as `(asked name, name today, owner id, control file)`.
+    async fn verifier(repos: Vec<(&'static str, &'static str, u64, String)>) -> TagVerifier {
         let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
-            let found = files.iter().find_map(|(repo, text)| {
-                (uri.path() == format!("/repos/{repo}/contents/{CONTROL_FILE}"))
+            let found = repos.iter().find_map(|(asked, today, owner, text)| {
+                let rest = uri.path().strip_prefix(&format!("/repos/{asked}"))?;
+                if rest.is_empty() {
+                    let body = serde_json::json!({"full_name": today, "owner": {"id": owner}});
+                    return Some(body.to_string());
+                }
+                (rest == format!("/contents/{CONTROL_FILE}") && !text.is_empty())
                     .then(|| text.clone())
             });
             async move { found.ok_or(axum::http::StatusCode::NOT_FOUND) }
@@ -234,9 +285,22 @@ mod tests {
     async fn a_repository_names_the_org_that_may_publish_from_it() {
         let (ours, theirs) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let verifier = verifier(vec![
-            ("acme/one", format!("# orgs\n  {}\n", control_line(ours))),
-            ("acme/two", control_line(theirs)),
-            ("shared/.github", control_line(ours)),
+            (
+                "acme/one",
+                "Acme/one",
+                1,
+                format!("# orgs\n  {}\n", control_line(ours)),
+            ),
+            ("acme/two", "acme/two", 1, control_line(theirs)),
+            ("shared/any", "shared/any", 2, String::new()),
+            ("shared/.github", "shared/.github", 2, control_line(ours)),
+            // An account was renamed, and somebody else took its old name.
+            ("taken/tool", "renamed/tool", 3, String::new()),
+            ("taken/.github", "taken/.github", 4, control_line(ours)),
+            // The `.github` name leads to a repository of another account.
+            ("fresh/tool", "fresh/tool", 5, String::new()),
+            ("fresh/.github", "gone/.github", 6, control_line(ours)),
+            ("moved/tool", "elsewhere/tool", 7, control_line(ours)),
         ])
         .await;
         for (url, expected) in [
@@ -246,6 +310,10 @@ mod tests {
             ("https://github.com/acme/three", RepoControl::Unproven),
             // The owner's `.github` repository covers every repository.
             ("https://github.com/shared/any", RepoControl::Proven),
+            ("https://github.com/shared/absent", RepoControl::Unproven),
+            ("https://github.com/taken/tool", RepoControl::Unreadable),
+            ("https://github.com/fresh/tool", RepoControl::Unproven),
+            ("https://github.com/moved/tool", RepoControl::Unreadable),
             ("https://gitlab.com/acme/one", RepoControl::Skipped),
             ("https://www.github.com/acme/one", RepoControl::Unreadable),
             ("ssh://git@GitHub.com/acme/one", RepoControl::Unreadable),
