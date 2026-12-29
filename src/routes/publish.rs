@@ -25,6 +25,32 @@ use crate::state::AppState;
 use crate::storage::artifact_key;
 use crate::verify::{CONTROL_FILE, RepoControl, TagCheck, control_line};
 
+/// The publisher must control the repository, not just name one that exists.
+async fn require_repository_control(
+    state: &AppState,
+    org: &org::Model,
+    repo_url: &str,
+) -> ApiResult<()> {
+    match state.verifier.repo_control(repo_url, org.id).await? {
+        RepoControl::Skipped | RepoControl::Proven => Ok(()),
+        RepoControl::Unproven => Err(ApiErr {
+            status: StatusCode::FORBIDDEN,
+            code: "repository_not_verified",
+            message: format!(
+                "{repo_url} does not name org `{}`. Add the line `{}` to `{CONTROL_FILE}` on its \
+                 default branch, or in the owner's `.github` repository to cover all of the \
+                 owner's repositories, then publish again",
+                org.slug,
+                control_line(org.id)
+            ),
+        }),
+        RepoControl::Unreadable => Err(ApiErr::bad_request(
+            "invalid_repository_url",
+            format!("write the repository as https://github.com/owner/repo, not `{repo_url}`"),
+        )),
+    }
+}
+
 pub async fn publish(
     State(state): State<Arc<AppState>>,
     Path((org_slug, name, ver)): Path<(String, String, String)>,
@@ -111,35 +137,7 @@ pub async fn publish(
         );
     }
 
-    match state
-        .verifier
-        .repo_control(&m.repository.url, org_row.id)
-        .await?
-    {
-        RepoControl::Skipped | RepoControl::Proven => {}
-        RepoControl::Unproven => {
-            return Err(ApiErr {
-                status: StatusCode::FORBIDDEN,
-                code: "repository_not_verified",
-                message: format!(
-                    "{} does not name org `{org_slug}`. Add the line `{}` to `{CONTROL_FILE}` on \
-                     its default branch, or in the owner's `.github` repository to cover all of \
-                     the owner's repositories, then publish again",
-                    m.repository.url,
-                    control_line(org_row.id)
-                ),
-            });
-        }
-        RepoControl::Unreadable => {
-            return Err(ApiErr::bad_request(
-                "invalid_repository_url",
-                format!(
-                    "write the repository as https://github.com/owner/repo, not `{}`",
-                    m.repository.url
-                ),
-            ));
-        }
-    }
+    require_repository_control(&state, &org_row, &m.repository.url).await?;
 
     match state
         .verifier
