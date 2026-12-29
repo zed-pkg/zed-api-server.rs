@@ -23,7 +23,7 @@ use crate::entities::{org, package, version};
 use crate::error::{ApiErr, ApiResult};
 use crate::state::AppState;
 use crate::storage::artifact_key;
-use crate::verify::TagCheck;
+use crate::verify::{CONTROL_FILE, RepoControl, TagCheck, control_line};
 
 pub async fn publish(
     State(state): State<Arc<AppState>>,
@@ -113,6 +113,36 @@ pub async fn publish(
 
     match state
         .verifier
+        .repo_control(&m.repository.url, org_row.id)
+        .await?
+    {
+        RepoControl::Skipped | RepoControl::Proven => {}
+        RepoControl::Unproven => {
+            return Err(ApiErr {
+                status: StatusCode::FORBIDDEN,
+                code: "repository_not_verified",
+                message: format!(
+                    "{} does not name org `{org_slug}`. Add the line `{}` to `{CONTROL_FILE}` on \
+                     its default branch, or in the owner's `.github` repository to cover all of \
+                     the owner's repositories, then publish again",
+                    m.repository.url,
+                    control_line(org_row.id)
+                ),
+            });
+        }
+        RepoControl::Unreadable => {
+            return Err(ApiErr::bad_request(
+                "invalid_repository_url",
+                format!(
+                    "write the repository as https://github.com/owner/repo, not `{}`",
+                    m.repository.url
+                ),
+            ));
+        }
+    }
+
+    match state
+        .verifier
         .verify(m.repository.vcs, &m.repository.url, &meta.vcs_tag)
         .await?
     {
@@ -133,14 +163,8 @@ pub async fn publish(
 
     let key = artifact_key(&actual_sha, meta.format.extension());
     let artifact_len = artifact.len() as i64;
-    let alias_keys = crate::storage::guessable_alias_keys(
-        &org_slug,
-        &name,
-        &ver,
-        &meta.vcs_tag,
-        meta.format.extension(),
-        &m.repository.url,
-    );
+    let alias_keys =
+        crate::storage::guessable_alias_keys(&org_slug, &name, &ver, meta.format.extension());
 
     // Verify the publisher's signature here or never. A signature is checked
     // by consumers at a time when this server may be unreachable, so admitting

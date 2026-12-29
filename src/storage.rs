@@ -646,33 +646,18 @@ pub fn artifact_key(sha256: &str, extension: &str) -> String {
     format!("artifacts/{sha256}.{extension}")
 }
 
-/// Guessable public-R2 aliases so a client can fetch without `registry.zpkg.net`.
-/// The content-addressed [`artifact_key`] remains the canonical object; these
-/// extra keys are copies of the same bytes. Layout matches
-/// `zed-interfaces::source::r2_object_keys` (duplicated here because this
-/// crate's interfaces pin predates that module).
-pub fn guessable_alias_keys(
-    org: &str,
-    name: &str,
-    version: &str,
-    vcs_tag: &str,
-    extension: &str,
-    repo_url: &str,
-) -> Vec<String> {
-    let (owner, repo) = crate::verify::parse_github(repo_url)
-        .unwrap_or_else(|| (org.to_string(), name.to_string()));
-    let mut keys = Vec::new();
-    if safe_r2_segments(&[&owner, &repo, vcs_tag, name, version, extension]) {
-        keys.push(format!(
-            "github/{owner}/{repo}/{vcs_tag}/{name}-{version}.{extension}"
-        ));
+/// The public-R2 alias that lets a client fetch without `registry.zpkg.net`.
+/// The content-addressed [`artifact_key`] remains the canonical object; this
+/// extra key is a copy of the same bytes. It is built only from the org, name
+/// and version, which one publisher owns, and never from the repository a
+/// manifest declares.
+pub fn guessable_alias_keys(org: &str, name: &str, version: &str, extension: &str) -> Vec<String> {
+    if !safe_r2_segments(&[org, name, version, extension]) {
+        return Vec::new();
     }
-    if safe_r2_segments(&[org, name, version, extension]) {
-        keys.push(format!(
-            "packages/{org}/{name}/{version}/{name}-{version}.{extension}"
-        ));
-    }
-    keys
+    vec![format!(
+        "packages/{org}/{name}/{version}/{name}-{version}.{extension}"
+    )]
 }
 
 fn safe_r2_segments(parts: &[&str]) -> bool {
@@ -726,43 +711,12 @@ mod tests {
     }
 
     #[test]
-    fn guessable_aliases_follow_github_and_package_layout() {
+    fn guessable_aliases_use_only_what_the_publisher_owns() {
         assert_eq!(
-            guessable_alias_keys(
-                "zed-pkg",
-                "zed-cli",
-                "0.1.0",
-                "v0.1.0",
-                "tar.gz",
-                "https://github.com/zed-pkg/zed-cli",
-            ),
-            vec![
-                "github/zed-pkg/zed-cli/v0.1.0/zed-cli-0.1.0.tar.gz".to_string(),
-                "packages/zed-pkg/zed-cli/0.1.0/zed-cli-0.1.0.tar.gz".to_string(),
-            ]
+            guessable_alias_keys("zed-pkg", "zed-cli", "0.1.0", "tar.gz"),
+            vec!["packages/zed-pkg/zed-cli/0.1.0/zed-cli-0.1.0.tar.gz".to_string()]
         );
-    }
-
-    #[test]
-    fn guessable_aliases_reject_path_traversal_in_the_tag() {
-        let keys = guessable_alias_keys(
-            "acme",
-            "tool",
-            "1.0.0",
-            "../evil",
-            "tar.gz",
-            "https://github.com/acme/tool",
-        );
-        assert!(
-            !keys
-                .iter()
-                .any(|key| key.contains("..") || key.contains("github/")),
-            "{keys:?}"
-        );
-        assert_eq!(
-            keys,
-            vec!["packages/acme/tool/1.0.0/tool-1.0.0.tar.gz".to_string()]
-        );
+        assert!(guessable_alias_keys("acme", "tool", "../evil", "tar.gz").is_empty());
     }
 
     #[tokio::test]

@@ -99,7 +99,7 @@ env = "ZED_VERIFY_TAGS"
 aliases = ["verify-tags"]
 type = "string"
 default = "off"
-help = "Source-tag verification policy: off or github."
+help = "Source tag and repository control checks: off or github."
 
 [flags.shared-auth-url]
 env = "SHARED_AUTH_URL"
