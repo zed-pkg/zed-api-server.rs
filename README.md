@@ -128,7 +128,8 @@ client-side either way.
 A GitHub repository must also name the org that publishes from it
 (`repository_not_verified` otherwise). Add the line `zpkg-verify=<org id>` to
 `.well-known/zpkg-verify.txt` on the repository's default branch, or in the
-owner's `.github` repository to cover all of their repositories. The error
+owner's `.github` repository to cover all of their repositories. Declare the
+repository by its current name; a name that GitHub redirects is refused. The error
 message gives the exact line. Several orgs may be listed, one per line.
 
 ## Run it
