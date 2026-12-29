@@ -754,7 +754,9 @@ mod tests {
             "https://github.com/acme/tool",
         );
         assert!(
-            !keys.iter().any(|key| key.contains("..") || key.contains("github/")),
+            !keys
+                .iter()
+                .any(|key| key.contains("..") || key.contains("github/")),
             "{keys:?}"
         );
         assert_eq!(
