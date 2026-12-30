@@ -23,7 +23,35 @@ use crate::entities::{org, package, version};
 use crate::error::{ApiErr, ApiResult};
 use crate::state::AppState;
 use crate::storage::artifact_key;
-use crate::verify::TagCheck;
+use crate::verify::{CONTROL_FILE, RepoControl, TagCheck, control_line};
+
+/// The publisher must control the repository, not just name one that exists.
+async fn require_repository_control(
+    state: &AppState,
+    org: &org::Model,
+    repo_url: &str,
+) -> ApiResult<()> {
+    match state.verifier.repo_control(repo_url, org.id).await? {
+        RepoControl::Skipped | RepoControl::Proven => Ok(()),
+        RepoControl::Unproven => Err(ApiErr {
+            status: StatusCode::FORBIDDEN,
+            code: "repository_not_verified",
+            message: format!(
+                "{repo_url} does not name org `{}`. Add the line `{}` to `{CONTROL_FILE}` on its \
+                 default branch, or in the owner's `.github` repository to cover all of the \
+                 owner's repositories, then publish again",
+                org.slug,
+                control_line(org.id)
+            ),
+        }),
+        RepoControl::Unreadable => Err(ApiErr::bad_request(
+            "invalid_repository_url",
+            format!(
+                "write the repository as https://github.com/owner/repo, with its current name on GitHub, not `{repo_url}`"
+            ),
+        )),
+    }
+}
 
 pub async fn publish(
     State(state): State<Arc<AppState>>,
@@ -111,6 +139,8 @@ pub async fn publish(
         );
     }
 
+    require_repository_control(&state, &org_row, &m.repository.url).await?;
+
     match state
         .verifier
         .verify(m.repository.vcs, &m.repository.url, &meta.vcs_tag)
@@ -133,14 +163,8 @@ pub async fn publish(
 
     let key = artifact_key(&actual_sha, meta.format.extension());
     let artifact_len = artifact.len() as i64;
-    let alias_keys = crate::storage::guessable_alias_keys(
-        &org_slug,
-        &name,
-        &ver,
-        &meta.vcs_tag,
-        meta.format.extension(),
-        &m.repository.url,
-    );
+    let alias_keys =
+        crate::storage::guessable_alias_keys(&org_slug, &name, &ver, meta.format.extension());
 
     // Verify the publisher's signature here or never. A signature is checked
     // by consumers at a time when this server may be unreachable, so admitting
