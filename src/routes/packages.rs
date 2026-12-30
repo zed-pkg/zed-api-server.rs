@@ -28,7 +28,8 @@ pub async fn get_package(
     let tags = super::tags_of(&pkg);
     Ok(Json(PackageMetadata {
         org: org_slug,
-        name,
+        project: super::project_and_name(&name).0,
+        name: super::project_and_name(&name).1,
         description: pkg.description,
         vcs: pkg.vcs.parse().unwrap_or_default(),
         repo_url: pkg.repo_url,

@@ -61,7 +61,8 @@ pub async fn yank(
     .await;
     Ok(Json(YankResponse {
         org: org_slug,
-        name,
+        project: super::project_and_name(&name).0,
+        name: super::project_and_name(&name).1,
         version: ver,
         yanked: updated.yanked,
     }))

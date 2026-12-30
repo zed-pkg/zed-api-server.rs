@@ -103,7 +103,8 @@ pub async fn semantic_search(
         }
         items.push(SemanticHit {
             org: org_row.slug,
-            name: pkg.name,
+            project: super::project_and_name(&pkg.name).0,
+            name: super::project_and_name(&pkg.name).1,
             description: pkg.description,
             distance: neighbor.distance,
             tags,

@@ -442,7 +442,21 @@ pub(super) fn declared_document(
         .build_dependencies
         .iter()
         .map(|kv| (kv, DependencyKind::Build));
+    // The graph document has no field for a project. Say so rather than show
+    // another package's name.
+    let three_levels = |name: &str| {
+        ApiErr::bad_request(
+            "graph_unsupported",
+            format!("dependency graphs do not support three-level names yet: `{name}`"),
+        )
+    };
+    if manifest.package.project.is_some() {
+        return Err(three_levels(&manifest.full_name()));
+    }
     for ((key, requirement), kind) in runtime.chain(build) {
+        if key.starts_with('@') {
+            return Err(three_levels(key));
+        }
         // Publish validates dependency keys, so a key without an `org/name`
         // split means the stored artifact is corrupt. Fail the request rather
         // than emit a graph that quietly omits an edge.

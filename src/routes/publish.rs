@@ -10,10 +10,11 @@ use axum::http::{HeaderMap, StatusCode, header};
 use chrono::Utc;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, SqlErr,
-    TransactionTrait,
+    ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    QuerySelect, SqlErr, TransactionTrait,
 };
 use uuid::Uuid;
+use zed_interfaces::package_wire_name;
 use zed_interfaces::registry::{
     PUBLISH_ARTIFACT_FIELD, PUBLISH_META_FIELD, PublishMeta, PublishResponse,
 };
@@ -94,15 +95,18 @@ pub async fn publish(
         .validate()
         .map_err(|e| ApiErr::bad_request("invalid_manifest", e.to_string()))?;
     let m = &meta.manifest.package;
-    if m.org != org_slug || m.name != name || m.version != ver {
+    let declared_name = package_wire_name(m.project.as_deref(), &m.name);
+    if m.org != org_slug || declared_name != name || m.version != ver {
         return Err(ApiErr::bad_request(
             "manifest_url_mismatch",
             format!(
-                "manifest says {}/{}@{}, url says {org_slug}/{name}@{ver}",
-                m.org, m.name, m.version
+                "manifest says {}/{declared_name}@{}, url says {org_slug}/{name}@{ver}",
+                m.org, m.version
             ),
         ));
     }
+
+    require_storable_name(&name)?;
 
     let actual_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&artifact));
     if actual_sha != meta.sha256 {
@@ -131,7 +135,7 @@ pub async fn publish(
     {
         tracing::info!(
             org = %m.org,
-            name = %m.name,
+            name = %name,
             version = %m.version,
             target = %descriptor.platform.target,
             files = descriptor.files.len(),
@@ -189,7 +193,8 @@ pub async fn publish(
     if !meta.signatures.is_empty() {
         let attestation = zed_interfaces::signing::VersionAttestationV1 {
             org: org_slug.clone(),
-            name: name.clone(),
+            project: super::project_and_name(&name).0,
+            name: super::project_and_name(&name).1,
             version: ver.clone(),
             sha256: actual_sha.clone(),
             size: artifact_len.max(0) as u64,
@@ -310,6 +315,10 @@ pub async fn publish(
     // publishers; until then, an orphan is safer than a broken committed
     // release (DEN-660, formal/package_publication.qnt).
     let txn = state.db.begin().await?;
+    if let Err(err) = require_one_spelling(&txn, &org_row, &name).await {
+        let _ = txn.rollback().await;
+        return Err(err);
+    }
     let pkg = match upsert_package(&txn, &org_row, &name, &meta).await {
         Ok(pkg) => pkg,
         Err(err) => {
@@ -397,7 +406,8 @@ pub async fn publish(
     .await;
     Ok(Json(PublishResponse {
         org: org_slug,
-        name,
+        project: super::project_and_name(&name).0,
+        name: super::project_and_name(&name).1,
         version: ver,
         sha256: actual_sha,
     }))
@@ -473,7 +483,7 @@ async fn adopt_canonical_publish(
         zed_orm_core::publication::MachinePublishInput {
             org_slug: package.org.clone(),
             org_name: Some(org_row.slug.clone()),
-            package_name: package.name.clone(),
+            package_name: package_wire_name(package.project.as_deref(), &package.name).into_owned(),
             description: package.description.clone(),
             vcs: package.repository.vcs.to_string(),
             repo_url: package.repository.url.clone(),
@@ -575,6 +585,59 @@ async fn find_package_row(
         .filter(package::Column::Name.eq(name))
         .one(&state.db)
         .await?)
+}
+
+/// The canonical table takes 2 to 128 characters that end in a letter or digit.
+/// Say so here, because there the answer would be an internal error.
+fn require_storable_name(name: &str) -> ApiResult<()> {
+    let ends_well = name
+        .bytes()
+        .next_back()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric());
+    if name.len() > 128 || !ends_well {
+        return Err(ApiErr::bad_request(
+            "unsupported_package_name",
+            format!("`{name}` must have at most 128 characters and end in a letter or digit"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a new name that differs from one in this organization only in `-` and
+/// `_`, for the project as well as for the package.
+async fn require_one_spelling<C: ConnectionTrait>(
+    conn: &C,
+    org_row: &org::Model,
+    name: &str,
+) -> ApiResult<()> {
+    let folded = |text: &str| text.replace('_', "-");
+    let (project, _) = super::project_and_name(name);
+    let taken: Vec<String> = package::Entity::find()
+        .select_only()
+        .column(package::Column::Name)
+        .filter(package::Column::OrgId.eq(org_row.id))
+        .into_tuple()
+        .all(conn)
+        .await?;
+    if taken.iter().any(|other| other == name) {
+        return Ok(());
+    }
+    let clash = taken.iter().find(|other| {
+        let (other_project, _) = super::project_and_name(other);
+        let same_package = folded(other) == folded(name);
+        let same_project = other_project != project
+            && other_project.as_deref().map(folded) == project.as_deref().map(folded);
+        same_package || same_project
+    });
+    match clash {
+        Some(other) => Err(ApiErr::conflict(
+            "name_too_similar",
+            format!(
+                "`{name}` differs from the existing `{other}` only in `-` and `_`; use the same spelling"
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 async fn upsert_package<C: ConnectionTrait>(
@@ -898,6 +961,135 @@ mod tests {
         .await
         .unwrap()
         .status()
+    }
+
+    /// Publish `wire_name` with a manifest that declares `project` and `name`.
+    async fn put_named(
+        state: &Arc<AppState>,
+        wire_name: &str,
+        project: Option<&str>,
+        name: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let artifact = b"hi!";
+        let mut package = serde_json::json!({
+            "org": "acme",
+            "name": name,
+            "version": "1.0.0",
+            "repository": { "vcs": "git", "url": "https://github.com/acme/http-kit" }
+        });
+        if let Some(project) = project {
+            package["project"] = project.into();
+        }
+        let meta = serde_json::json!({
+            "manifest": { "package": package },
+            "vcs_tag": "v1.0.0",
+            "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(artifact)),
+            "size": artifact.len(),
+        });
+        let body = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n{meta}\r\n\
+             --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"artifact\"; filename=\"a.tar.gz\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\nhi!\r\n--{BOUNDARY}--\r\n"
+        );
+        send(
+            state,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/packages/acme/{wire_name}/versions/1.0.0"))
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN_PLAINTEXT}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn get_json(state: &Arc<AppState>, uri: &str) -> (StatusCode, serde_json::Value) {
+        send(
+            state,
+            Request::builder().uri(uri).body(Body::empty()).unwrap(),
+        )
+        .await
+    }
+
+    async fn send(
+        state: &Arc<AppState>,
+        request: Request<Body>,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = super::super::router(state.clone(), 8 * 1024 * 1024)
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn a_three_level_name_is_published_and_read_back() {
+        let db = test_db().await;
+        seed(&db, "ORIGINAL").await;
+        let state = state_with(db).await;
+
+        let (status, body) = put_named(&state, "net.http", Some("net"), "http").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["project"], "net");
+        assert_eq!(body["name"], "http");
+
+        for uri in [
+            "/v1/packages/acme/net.http",
+            "/v1/packages/acme/net.http/versions/1.0.0",
+        ] {
+            let (status, body) = get_json(&state, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(body["project"], "net", "{uri}");
+            assert_eq!(body["name"], "http", "{uri}");
+        }
+        let (_, two_level) = get_json(&state, "/v1/packages/acme/http-kit").await;
+        assert!(two_level.get("project").is_none(), "{two_level}");
+        let (status, _) = get_json(&state, "/v1/packages/acme/http").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_route_must_name_the_project_the_manifest_declares() {
+        let db = test_db().await;
+        seed(&db, "ORIGINAL").await;
+        let state = state_with(db).await;
+        for (route, project) in [
+            ("http", Some("net")),
+            ("net.http", None),
+            ("web.http", Some("net")),
+        ] {
+            let (status, body) = put_named(&state, route, project, "http").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn names_that_differ_only_in_hyphen_and_underscore_are_refused() {
+        let db = test_db().await;
+        seed(&db, "ORIGINAL").await;
+        let state = state_with(db).await;
+        let ok = put_named(&state, "my-net.http-cli", Some("my-net"), "http-cli").await;
+        assert_eq!(ok.0, StatusCode::OK, "{}", ok.1);
+
+        for (route, project, name) in [
+            ("my-net.http_cli", Some("my-net"), "http_cli"),
+            ("my_net.http-cli", Some("my_net"), "http-cli"),
+            // A new package may not bring in a second spelling of the project.
+            ("my_net.other", Some("my_net"), "other"),
+        ] {
+            let (status, body) = put_named(&state, route, project, name).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{route}: {body}");
+        }
+        let (status, body) = put_named(&state, "my-net.other", Some("my-net"), "other").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     async fn description_of(db: &DatabaseConnection, pkg_id: Uuid) -> Option<String> {
