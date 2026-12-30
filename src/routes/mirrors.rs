@@ -98,7 +98,8 @@ pub async fn get_signed_index(
         schema: SIGNED_INDEX_SCHEMA_V1.to_owned(),
         payload: IndexAttestationV1 {
             org: org_slug,
-            name,
+            project: super::project_and_name(&name).0,
+            name: super::project_and_name(&name).1,
             sequence: pkg.index_sequence.max(1) as u64,
             versions,
             mirrors,
@@ -127,7 +128,12 @@ pub async fn put_signed_index(
     )?;
     let pkg = find_package(&state, &org_row, &name).await?;
 
-    if document.payload.org != org_slug || document.payload.name != name {
+    if document.payload.org != org_slug
+        || zed_interfaces::package_wire_name(
+            document.payload.project.as_deref(),
+            &document.payload.name,
+        ) != name
+    {
         return Err(crate::error::ApiErr::bad_request(
             "index_identity_mismatch",
             "the signed index names a different package than the route does",

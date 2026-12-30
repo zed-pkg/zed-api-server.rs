@@ -236,6 +236,18 @@ pub(super) async fn find_package(
         .ok_or_else(|| ApiErr::not_found("package"))
 }
 
+/// The project and the package's own name.
+///
+/// Routes, rows and storage keys hold `project.name` for a package named
+/// `@org.project.name`, and plain `name` for an older `org/name`. A two-level
+/// name never contains a dot, so one never stands for the other.
+pub(super) fn project_and_name(stored: &str) -> (Option<String>, String) {
+    match stored.split_once('.') {
+        Some((project, name)) => (Some(project.to_string()), name.to_string()),
+        None => (None, stored.to_string()),
+    }
+}
+
 pub(super) fn sort_versions_desc(versions: &mut [String]) {
     // Tolerant of calendar/foreign version spellings (zed-docs issue #3).
     zed_interfaces::version::sort_desc(versions);
@@ -288,7 +300,8 @@ pub(super) fn version_metadata(
 ) -> zed_interfaces::registry::VersionMetadata {
     zed_interfaces::registry::VersionMetadata {
         org: org.to_string(),
-        name: name.to_string(),
+        project: project_and_name(name).0,
+        name: project_and_name(name).1,
         version: row.version.clone(),
         sha256: row.sha256.clone(),
         size: row.size as u64,
@@ -301,6 +314,8 @@ pub(super) fn version_metadata(
             zed_interfaces::registry::artifact_path(&row.sha256)
         ),
         published_at: row.published_at.to_rfc3339(),
+        // The table keeps only the publisher's time so far.
+        registry_received_at: None,
         yanked: row.yanked,
         // Stored verbatim and returned verbatim: the publisher's signature
         // covers these exact bytes, so any normalization here would break

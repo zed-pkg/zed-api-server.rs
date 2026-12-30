@@ -81,7 +81,8 @@ pub async fn search(
         let latest = super::latest_visible_version(&versions);
         items.push(PackageSummary {
             org: org_row.slug,
-            name: pkg.name,
+            project: super::project_and_name(&pkg.name).0,
+            name: super::project_and_name(&pkg.name).1,
             description: pkg.description,
             latest,
             tags,
