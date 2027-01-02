@@ -26,32 +26,25 @@ effects: that is the point of pushing effects outward.
 ## Running the check
 
 ```sh
-python3 tools/fp-conformance/fp_conformance.py .                    # report
-python3 tools/fp-conformance/fp_conformance.py . --limit 200        # more detail
-python3 tools/fp-conformance/fp_conformance.py . --json /tmp/fp.json
+cargo install --locked --git https://github.com/zed-pkg/zed-lib-core \
+    --rev 5114f2b32344fabd3f8cbb1fc8aa9c1117b35364 fp-conformance
+fp-conformance .                    # report
+fp-conformance . --limit 200        # more detail
+fp-conformance . --json /tmp/fp.json
 ```
 
-Stdlib Python 3 only — no toolchain, no dependencies, no network — so it runs
-identically on a laptop and on a CI runner.
+The scanner is a Rust tool without dependencies. Its source and tests are in
+`tools/fp-conformance` of zed-lib-core, and CI installs the same commit.
 
-## The budget, and why CI is not red today
+## Why old findings do not turn CI red
 
-`tools/fp-conformance/budget.json` records the per-rule counts at the moment this
-check was introduced: **610 findings across 43 files
-and 15,131 lines**. CI compares against that budget and fails only when a
-rule's count *increases*. The existing backlog blocks nobody; new violations do.
-
-The budget is a ratchet. It should only ever move down. When you clear a class of
-violation, re-baseline in the same commit as the fix:
-
-```sh
-python3 tools/fp-conformance/fp_conformance.py . \
-    --write-budget tools/fp-conformance/budget.json
-```
-
-Raising the budget to turn CI green defeats the whole mechanism. Fix the code.
+CI scans the commit before and the new one with the same scanner, and fails only
+when a rule's count *increases*. The existing backlog blocks nobody; new
+violations do. Fix the code instead of moving the finding elsewhere.
 
 ## Baseline for this repository
+
+Counted on 2026-08-28 with the scanner of that time, which missed some code.
 
 | rule | count | severity | principle | what it flags |
 |---|---:|---|---|---|

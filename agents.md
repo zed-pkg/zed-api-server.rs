@@ -54,13 +54,13 @@ Functional programming is mostly the following:
 This repository carries an FP conformance ratchet. Before you land a change:
 
 ```sh
-python3 tools/fp-conformance/fp_conformance.py .
+cargo install --locked --git https://github.com/zed-pkg/zed-lib-core \
+    --rev 5114f2b32344fabd3f8cbb1fc8aa9c1117b35364 fp-conformance
+fp-conformance .
 ```
 
-CI compares your findings against `tools/fp-conformance/budget.json` and fails
-only when a rule's count *increases*. Do not raise the budget to get green — fix
-the new violations. When you clear a class of violation, lower the budget in the
-same commit with `--write-budget`.
+CI compares your findings with those of the commit before, and fails only when a
+rule's count *increases*. Fix the new violations.
 
 The principles, the rule codes and the remedy for each are in `FP-GUIDELINES.md`.
 
