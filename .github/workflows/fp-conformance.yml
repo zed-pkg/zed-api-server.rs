@@ -2,10 +2,8 @@ name: fp-conformance
 
 # Functional-programming conformance ratchet.
 #
-# Deliberately cheap: stdlib Python, no toolchain, no dependency install, no
-# network. It compares current findings against the recorded budget and fails
-# only on regression, so the pre-existing backlog never blocks a pull request
-# while new violations do.
+# The scanner is the Rust tool in zed-lib-core, installed from a pinned commit.
+# No rule count may increase over the commit before, so old findings block nobody.
 #
 # Language-native checks (cargo clippy, eslint, dart analyze) are configured in
 # the tree but not run here, to keep Actions minutes low. See FP-GUIDELINES.md.
@@ -17,7 +15,6 @@ on:
       - '**.ts'
       - '**.tsx'
       - '**.dart'
-      - 'tools/fp-conformance/**'
       - '.github/workflows/fp-conformance.yml'
   push:
     branches: [main, dev]
@@ -42,16 +39,26 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          fetch-depth: 2
 
-      - name: Scan
+      - name: Install the scanner
         run: |
-          python3 tools/fp-conformance/fp_conformance.py . \
+          cargo install --locked --git https://github.com/zed-pkg/zed-lib-core \
+            --rev 5114f2b32344fabd3f8cbb1fc8aa9c1117b35364 --root "$RUNNER_TEMP/fp" fp-conformance
+
+      - name: Compare with the commit before
+        run: |
+          set -euo pipefail
+          # The first parent: the base of a pull request, or main before a merge.
+          base=$(git rev-parse HEAD^1)
+          mkdir "$RUNNER_TEMP/fp-base"
+          git archive "$base" | tar -x -C "$RUNNER_TEMP/fp-base"
+          scanner="$RUNNER_TEMP/fp/bin/fp-conformance"
+          "$scanner" "$RUNNER_TEMP/fp-base" --json "$RUNNER_TEMP/fp-base.json" --quiet
+          "$scanner" . \
             --json fp-findings.json \
-            --budget tools/fp-conformance/budget.json \
+            --compare-json "$RUNNER_TEMP/fp-base.json" \
             --limit 60
 
       - name: Upload findings
